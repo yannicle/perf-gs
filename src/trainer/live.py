@@ -170,7 +170,7 @@ class LiveTrainer:
 
     def kill(self, ids: np.ndarray) -> None:
         """Make splats transparent so the next densify tick prunes them."""
-        p = self.pipeline; rec = p.primitives.read()
+        self.sync(); p = self.pipeline; rec = p.primitives.read()
         rec["opacity"][np.asarray(ids)] = -20.0
         p.primitives.write(rec)
 
@@ -215,6 +215,10 @@ class LiveTrainer:
                 self.timing["densify"] += time.time() - t1
         self.timing["train"] += time.time() - t0 - 0.0
 
+    def invalidate_viewers(self) -> None:
+        for v in self.viewers.values():
+            v[1] = -10 ** 9
+
     def sync(self) -> None:
         self.pipeline.runtime.wait_for_idle()
 
@@ -229,8 +233,8 @@ class LiveTrainer:
 
     def state(self) -> dict:
         self.sync(); p = self.pipeline; rec = p.primitives.read()
-        out = dict(means=rec["mean"].copy(), scales=np.exp(rec["log_scale"]), quats=rec["rot_quat"].copy(),
-                   opacities=1 / (1 + np.exp(-rec["opacity"])), sh0=rec["sh0"].copy())
+        out = dict(means=rec["mean"].copy(), scales=np.exp(rec["log_scale"]), log_scales=rec["log_scale"].copy(), quats=rec["rot_quat"].copy(),
+                   opacities=1 / (1 + np.exp(-rec["opacity"])), opacity_logits=rec["opacity"].copy(), sh0=rec["sh0"].copy())
         if p.buffers.sh_enabled:
             out["rest"] = p.primitives.read_features_rest(len(rec))
         return out
@@ -263,7 +267,7 @@ class LiveTrainer:
 
     def render_at(self, w2c: np.ndarray, fx: float, fy: float, cx: float, cy: float, w: int, h: int, *, sync_every: int = 300):
         """RGB (h,w,3) and alpha (h,w) from any intrinsics / size. Non-training sizes use a copy of the splat refreshed every ``sync_every`` steps."""
-        if (w, h) == (self.width, self.height) and (fx, fy, cx, cy) == (self.fx, self.fy, self.cx, self.cy):
+        if (w, h) == (self.width, self.height) and np.allclose([fx, fy, cx, cy], [self.fx, self.fy, self.cx, self.cy], atol=1e-3):
             return self.render(w2c)
         pipe = self._viewer(w, h); self._sync_viewer((w, h), sync_every)
         cam = Camera(view_matrix=np.ascontiguousarray(w2c, np.float32), proj_matrix=_projection_matrix(fx, fy, cx, cy, w, h), image_size=(w, h))
