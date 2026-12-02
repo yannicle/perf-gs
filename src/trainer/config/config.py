@@ -57,6 +57,8 @@ class LossConfig:
     alpha_weight: float = 0.0
     ssim_weight: float = 0.2
     l2_weight: float = 0.0
+    # Target pixels with alpha below this get no gradient (0 = off); the live trainer masks the robot / people this way.
+    mask_thresh: float = 0.0
 
 
 @dataclass(frozen=True)

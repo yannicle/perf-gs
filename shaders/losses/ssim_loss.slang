@@ -179,7 +179,8 @@ void ssimGradient(
     uniform uint2 frame_dim,
     uniform float lambda_ssim,
     uniform float w_alpha,
-    uniform float lambda_l2)
+    uniform float lambda_l2,
+    uniform float mask_thresh)
 {
     uint t = gtid.y * TILE + gtid.x;
     for (uint i = t; i < APRON_TEXELS; i += THREADS)
@@ -248,6 +249,11 @@ void ssimGradient(
 
     float4 rendered = output_image[p];
     float4 target = target_image[p];
+    if (target.a < mask_thresh)   // live use: alpha < thresh marks pixels excluded from training (0 = off)
+    {
+        dL_dC[p] = float4(0.0);
+        return;
+    }
     float3 x = rendered.rgb;
     float3 y = target.rgb;   // sRGB, no linearization
 

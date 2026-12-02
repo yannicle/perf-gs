@@ -57,7 +57,7 @@ class LiveTrainer:
         sessions = SlangSessions(self.device)
         self.pipeline = TrainingPipeline(
             self.device, width, height, max_splats=max_splats, gpu_lock=create_gpu_queue_lock(viewer_enabled=False),
-            raster_config=self.config.raster, loss_config=self.config.loss, regularization_config=self.config.regularization,
+            raster_config=self.config.raster, loss_config=replace(self.config.loss, mask_thresh=0.5), regularization_config=self.config.regularization,
             appearance_config=self.config.appearance, stbn_config=self.config.stbn, densify_mode=self.config.densify_mode,
             slang_session=sessions.session_for(shader_specialization(args)))
         p = self.pipeline
@@ -79,6 +79,8 @@ class LiveTrainer:
         self.cams: list[Camera] = []
         self.targets: list[spy.Texture] = []
         self.enabled: list[bool] = []
+        self.kind: list[int] = []         # caller-defined class of each view (e.g. which rig view), for sampling weights
+        self.viewers: dict[tuple[int, int], tuple] = {}   # (w, h) -> (viewer-only pipeline, step it last synced at)
         self.step_count = 0          # training steps so far
         self.densify_every, self.densify_from = densify_every, densify_from
         self.sh_band = sh_band_steps          # live: a new SH band every N steps (the CLI scales it with the run length)
@@ -94,10 +96,14 @@ class LiveTrainer:
         proj = _projection_matrix(self.fx, self.fy, self.cx, self.cy, self.width, self.height)
         return Camera(view_matrix=np.ascontiguousarray(w2c, np.float32), proj_matrix=proj, image_size=(self.width, self.height))
 
-    def add_view(self, image: np.ndarray, w2c: np.ndarray) -> int:
-        """``image``: (H, W, 3) uint8 or float [0,1] sRGB RGB; ``w2c``: 4x4 world->camera (OpenCV axes)."""
-        tex = self.pipeline.targets.create(image)
-        self.targets.append(tex); self.cams.append(self.camera(w2c)); self.enabled.append(True)
+    def add_view(self, image: np.ndarray, w2c: np.ndarray, mask: np.ndarray | None = None, kind: int = 0) -> int:
+        """``image``: (H, W, 3) uint8 or float [0,1] sRGB RGB; ``w2c``: 4x4 world->camera (OpenCV axes);
+        ``mask``: optional (H, W) bool, False = pixel excluded from training (robot, people)."""
+        if image.dtype != np.uint8:
+            image = np.clip(np.rint(image * 255), 0, 255).astype(np.uint8)
+        alpha = np.full(image.shape[:2] + (1,), 255, np.uint8) if mask is None else (mask[..., None].astype(np.uint8) * 255)
+        tex = self.pipeline.targets.create(np.concatenate([image, alpha], -1))
+        self.targets.append(tex); self.cams.append(self.camera(w2c)); self.enabled.append(True); self.kind.append(kind)
         return len(self.cams) - 1
 
     def set_pose(self, view_id: int, w2c: np.ndarray) -> None:
@@ -176,17 +182,19 @@ class LiveTrainer:
             t = int(self.config.position_lr_max_steps * (self.live_lr_frac + (1 - self.live_lr_frac) * f))
         return self.lr.at(t)
 
-    def step(self, n: int = 1, *, weights: np.ndarray | None = None, final: tuple[int, int] | None = None) -> None:
-        """Train ``n`` steps on random enabled views (relative ``weights`` per view, default uniform)."""
-        ids = np.array([i for i, e in enumerate(self.enabled) if e])
+    def step(self, n: int = 1, *, kind_weights: np.ndarray | None = None, recent_frac: float = 0.0, recent_n: int = 40,
+             final: tuple[int, int] | None = None) -> None:
+        """Train ``n`` steps on random enabled views. ``kind_weights[k]``: relative weight of views added with kind k;
+        ``recent_frac`` of the steps draw from the ``recent_n`` newest views."""
+        ids = np.flatnonzero(self.enabled)
         if len(ids) == 0 or self.n == 0:
             return
-        w = None if weights is None else np.asarray(weights, float)[ids]
-        pr = None if w is None else w / w.sum()
+        w = np.ones(len(ids)) if kind_weights is None else np.asarray(kind_weights, float)[np.asarray(self.kind)[ids]]
+        pr = w / w.sum(); rid = ids[-recent_n:]; rw = w[-recent_n:]; rp = rw / rw.sum()
         p, t0 = self.pipeline, time.time()
         for _ in range(n):
             self.step_count += 1; s = self.step_count
-            v = int(self.rng.choice(ids, p=pr))
+            v = int(self.rng.choice(rid, p=rp)) if recent_frac and self.rng.random() < recent_frac else int(self.rng.choice(ids, p=pr))
             p.targets.select(self.targets[v])
             ctx = IterationContextualVariables(
                 hardness_value=self.hardness.at(s), sh_degree=min(self.config.appearance.sh_degree, s // self.sh_band),
@@ -226,6 +234,41 @@ class LiveTrainer:
         if p.buffers.sh_enabled:
             out["rest"] = p.primitives.read_features_rest(len(rec))
         return out
+
+    def means(self) -> np.ndarray:
+        self.sync(); return self.pipeline.primitives.read()["mean"].copy()
+
+    # ---- rendering at other resolutions (preview window, held-out evaluation): a viewer-only pipeline per size, refreshed from the trainer
+    def _viewer(self, w: int, h: int) -> TrainingPipeline:
+        key = (w, h)
+        if key not in self.viewers:
+            p = self.pipeline
+            self.viewers[key] = [TrainingPipeline(self.device, w, h, max_splats=self.max_splats, raster_config=p.raster_config,
+                                                  appearance_config=p.appearance_config, viewer_only=True,
+                                                  slang_session=p.slang_session), -10 ** 9]
+        return self.viewers[key][0]
+
+    def _sync_viewer(self, key: tuple[int, int], every: int) -> None:
+        v = self.viewers[key]
+        if self.step_count - v[1] < every and v[1] >= 0:
+            return
+        p = self.pipeline; self.sync(); rec = p.primitives.read(); n = len(rec)
+        rest = p.primitives.read_features_rest(n) if p.buffers.sh_enabled else None
+        f3d = p.buffers.primitive.filter_3d.to_numpy().view(np.float32)[:n] if p.raster_config.mip_enabled else None
+        v[0].load_snapshot(rec["mean"], rec["log_scale"], rec["rot_quat"], np.zeros(n, np.float32), rec["sh0"], features_rest=rest,
+                           filter_3d=f3d, mip_kernel_size=p.raster_config.kernel_size,
+                           active_sh_degree=min(self.config.appearance.sh_degree, self.step_count // self.sh_band),
+                           opacity_logits=rec["opacity"], reset_optimizer=False)
+        v[1] = self.step_count
+
+    def render_at(self, w2c: np.ndarray, fx: float, fy: float, cx: float, cy: float, w: int, h: int, *, sync_every: int = 300):
+        """RGB (h,w,3) and alpha (h,w) from any intrinsics / size. Non-training sizes use a copy of the splat refreshed every ``sync_every`` steps."""
+        if (w, h) == (self.width, self.height) and (fx, fy, cx, cy) == (self.fx, self.fy, self.cx, self.cy):
+            return self.render(w2c)
+        pipe = self._viewer(w, h); self._sync_viewer((w, h), sync_every)
+        cam = Camera(view_matrix=np.ascontiguousarray(w2c, np.float32), proj_matrix=_projection_matrix(fx, fy, cx, cy, w, h), image_size=(w, h))
+        pipe.render(cam); img = pipe.read_output_image()
+        return img[..., :3], (img[..., 3] if img.shape[-1] > 3 else np.ones(img.shape[:2], np.float32))
 
     def save(self, path: str) -> None:
         self.sync(); save_ply(self.pipeline, path)

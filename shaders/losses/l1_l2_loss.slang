@@ -19,7 +19,8 @@ void computeLossGrad(
     uniform uint stbn_tile_pixels,
     uniform uint2 frame_dim,
     uniform float w_alpha,
-    uniform float lambda_l2)
+    uniform float lambda_l2,
+    uniform float mask_thresh)
 {
     uint2 p = dtid.xy;
     if (p.x >= frame_dim.x || p.y >= frame_dim.y) return;
@@ -35,6 +36,11 @@ void computeLossGrad(
 
     float4 rendered = output_image[p];
     float4 target = target_image[p];
+    if (target.a < mask_thresh)   // live use: alpha < thresh marks pixels excluded from training (0 = off)
+    {
+        dL_dC[p] = float4(0.0);
+        return;
+    }
 
     float3 C = rendered.rgb;
     float3 T = target.rgb;   // sRGB, compared directly (no linearization)

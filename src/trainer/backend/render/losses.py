@@ -65,6 +65,7 @@ class ImageLoss(ComputePass):
                     lambda_ssim=config.ssim_weight,
                     w_alpha=config.alpha_weight,
                     lambda_l2=config.l2_weight,
+                    mask_thresh=config.mask_thresh,
                     **stbn_kwargs)
         else:
             with self._marker_group("l1_l2_loss"):
@@ -76,4 +77,5 @@ class ImageLoss(ComputePass):
                     frame_dim=dims,
                     w_alpha=config.alpha_weight,
                     lambda_l2=config.l2_weight,
+                    mask_thresh=config.mask_thresh,
                     **stbn_kwargs)
