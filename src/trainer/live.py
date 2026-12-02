@@ -203,6 +203,8 @@ class LiveTrainer:
             p.train_step(self.cams[v], lrs=self._lrs(s, final), contextual=ctx)
             self.limiter.record(p.last_submit_id)
             growing = final is None or (s - final[0]) <= 0.63 * final[1]       # CLI: densify until 63% of the run, lr decays over all of it
+            if not growing and p.raster_config.mip_enabled and s % 100 == 0:
+                p.mip_filter.compute()                                          # as the CLI after its last densify tick
             if growing and s >= self.densify_from and s % self.densify_every == 0:
                 t1 = time.time()
                 ev = IterationEvents(iteration=s, densify=True, opacity_reset=False, structure=False, preview=False, render_all=False,
@@ -231,12 +233,24 @@ class LiveTrainer:
         img = p.read_output_image()
         return img[..., :3], (img[..., 3] if img.shape[-1] > 3 else np.ones(img.shape[:2], np.float32))
 
-    def state(self) -> dict:
-        self.sync(); p = self.pipeline; rec = p.primitives.read()
+    def state(self, bake: bool = False) -> dict:
+        """Splat arrays. The trainer renders with Mip-Splatting's 3D filter (scale^2 += f^2, opacity *= coef3d); with ``bake`` the
+        returned scales / opacities include it, so a renderer without the filter (gsplat, Unreal, ...) shows what the trainer sees."""
+        self.sync(); p = self.pipeline
+        if bake and p.raster_config.mip_enabled and self.cams:
+            self.update_mip_cameras(); self.sync()
+        rec = p.primitives.read()
         out = dict(means=rec["mean"].copy(), scales=np.exp(rec["log_scale"]), log_scales=rec["log_scale"].copy(), quats=rec["rot_quat"].copy(),
                    opacities=1 / (1 + np.exp(-rec["opacity"])), opacity_logits=rec["opacity"].copy(), sh0=rec["sh0"].copy())
         if p.buffers.sh_enabled:
             out["rest"] = p.primitives.read_features_rest(len(rec))
+        if bake and p.raster_config.mip_enabled:
+            f = p.buffers.primitive.filter_3d.to_numpy().view(np.float32)[:len(rec)].astype(np.float64)
+            s2 = np.exp(2 * rec["log_scale"].astype(np.float64)); s2f = s2 + (f ** 2)[:, None]
+            coef = np.sqrt(np.prod(s2, 1) / np.prod(s2f, 1))
+            pr = np.clip(out["opacities"] * coef, 1e-6, 1 - 1e-6)
+            out["log_scales"] = (0.5 * np.log(s2f)).astype(np.float32); out["scales"] = np.exp(out["log_scales"])
+            out["opacities"] = pr.astype(np.float32); out["opacity_logits"] = np.log(pr / (1 - pr)).astype(np.float32)
         return out
 
     def means(self) -> np.ndarray:
@@ -244,10 +258,10 @@ class LiveTrainer:
 
     # ---- rendering at other resolutions (preview window, held-out evaluation): a viewer-only pipeline per size, refreshed from the trainer
     def _viewer(self, w: int, h: int) -> TrainingPipeline:
-        key = (w, h)
+        key = (w, h); p = self.pipeline
+        cap = min(self.max_splats, int(max(self.n, 50_000) * 1.3))          # sized to the splat so far, not to the trainer's capacity
         if key not in self.viewers:
-            p = self.pipeline
-            self.viewers[key] = [TrainingPipeline(self.device, w, h, max_splats=self.max_splats, raster_config=p.raster_config,
+            self.viewers[key] = [TrainingPipeline(self.device, w, h, max_splats=cap, raster_config=p.raster_config,
                                                   appearance_config=p.appearance_config, viewer_only=True,
                                                   slang_session=p.slang_session), -10 ** 9]
         return self.viewers[key][0]
@@ -257,6 +271,8 @@ class LiveTrainer:
         if self.step_count - v[1] < every and v[1] >= 0:
             return
         p = self.pipeline; self.sync(); rec = p.primitives.read(); n = len(rec)
+        if n > v[0].max_splats:                                              # the splat outgrew this viewer: reallocate (contents are reloaded below)
+            v[0].resize(min(self.max_splats, int(n * 1.3)))
         rest = p.primitives.read_features_rest(n) if p.buffers.sh_enabled else None
         f3d = p.buffers.primitive.filter_3d.to_numpy().view(np.float32)[:n] if p.raster_config.mip_enabled else None
         v[0].load_snapshot(rec["mean"], rec["log_scale"], rec["rot_quat"], np.zeros(n, np.float32), rec["sh0"], features_rest=rest,
