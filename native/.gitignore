@@ -1,0 +1,4 @@
+# fetched headers (see README.md) and build output
+deps/
+build/
+build310/

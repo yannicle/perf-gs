@@ -18,10 +18,12 @@ import numpy as np
 import slangpy as spy
 
 from trainer.backend.densify.morton import morton_bounds  # noqa: F401  (re-exported for callers)
+from trainer.backend.densify.structure_tensor import StructureTensor
 from trainer.backend.export import save_ply
 from trainer.backend.memory.primitive_io import gaussian_records
 from trainer.backend.render.pipeline import TrainingPipeline
 from trainer.common.sh import sh_rest_coeffs
+from trainer.config.config_types import DensificationMode
 from trainer.config.config import (
     DensificationProperties, IterationContextualVariables, IterationEvents,
 )
@@ -41,8 +43,8 @@ class LiveTrainer:
     def __init__(self, width: int, height: int, fx: float, fy: float, cx: float, cy: float, *,
                  extent: float = 3.0, max_splats: int = 1_500_000, preset: str = "balanced",
                  sh_degree: int | None = None, world_radius: float = 64.0, densify_every: int = 100,
-                 densify_from: int = 300, lr_steps: int = 30_000, max_views: int = 4096, sh_band_steps: int = 750,
-                 extra_args: tuple[str, ...] = ()) -> None:
+                 densify_from: int = 300, lr_steps: int = 30_000, max_views: int = 4096, sh_band_steps: int = 750, structure_every_ticks: int = 3,
+                 extra_args: tuple[str, ...] = (), native: bool = False) -> None:
         argv = ["--scene", "-", "--preset", preset, "--downsample", "1", "--no-viewer", "--max-splats", str(max_splats),
                 "--densify-mode", "simple", "--densify-every", str(densify_every), "--densify-from", str(densify_from),
                 "--densify-to", str(10 ** 9), "--iters", str(lr_steps), "--position-lr-max-steps", str(lr_steps),
@@ -75,7 +77,9 @@ class LiveTrainer:
         self.kern = p.kernels.load({
             "clear_range": ("optimizers/grad_utils.slang", "clearUintRange"),
             "clear_adam": ("optimizers/grad_utils.slang", "clearAdamRange"),
-            "copy_floats": ("optimizers/grad_utils.slang", "copyFloatRange")})
+            "copy_floats": ("optimizers/grad_utils.slang", "copyFloatRange"),
+            "scatter_field": ("live/live_utils.slang", "scatterFloatField"),
+            "gather_field": ("live/live_utils.slang", "gatherFloatField")})
         self.cams: list[Camera] = []
         self.targets: list[spy.Texture] = []
         self.enabled: list[bool] = []
@@ -88,8 +92,20 @@ class LiveTrainer:
         self.timing = {"train": 0.0, "append": 0.0, "densify": 0.0}
         p.rasterizer.natural_vignetting = 0.0
         self._mip_views = 0
+        # structure-aware densification (SAD-GS, `--densify-mode structure-aware` in extra_args): per-view structure fields from the active
+        # target, accumulated every sad_accum_every steps; every `structure_every_ticks`-th densify tick is a structure (split) tick
+        self.structure = self.config.densify_mode == DensificationMode.STRUCTURE_AWARE
+        self.structure_every_ticks = structure_every_ticks; self.ticks = 0
+        self.sbuilder = (StructureTensor(self.device, width, height, commands=p.commands, kernels=p.kernels) if self.structure else None)
         self.n = 0                   # splat count as known on the host (updated after densify)
         self.live_lr_frac = 0.25     # position lr held at the schedule's value this far along while live
+        # native=True: training steps recorded and submitted by the C++ runner (native/, trainer.native_step) with the GIL
+        # released; falls back to Python if the module is not built. Not with structure-aware densify.
+        self.native = None
+        if native and not self.structure:
+            from trainer.native_step import NativeStepper, load_native
+            mod = load_native()
+            self.native = NativeStepper(self, mod) if mod is not None else None
 
     # ------------------------------------------------------------------ views
     def camera(self, w2c: np.ndarray) -> Camera:
@@ -154,6 +170,10 @@ class LiveTrainer:
                                 dst=b.primitive.values.storage, dst_offset=n * rec_f, count=floats.size)
             p.commands.dispatch(self.kern.clear_adam, "append_clear_adam", thread_count=[k, 1, 1],
                                 adam_state=b.adam.state.storage, begin=n, count=k)
+            if b.eta is not None:                                   # structure-aware accumulators of the new slots
+                for name, buf in (("n_total", b.eta.n_total), *b.eta.components.items()):
+                    p.commands.dispatch(self.kern.clear_range, "append_clear_eta_" + name, thread_count=[k, 1, 1],
+                                        buffer=buf.storage, begin=n, count=k, plane_stride=0, planes=1)
             if b.sh_enabled:
                 fu = b.sh.feat_uints
                 p.commands.dispatch(self.kern.clear_range, "append_clear_rest", thread_count=[k * fu, 1, 1],
@@ -170,9 +190,16 @@ class LiveTrainer:
 
     def kill(self, ids: np.ndarray) -> None:
         """Make splats transparent so the next densify tick prunes them."""
-        self.sync(); p = self.pipeline; rec = p.primitives.read()
-        rec["opacity"][np.asarray(ids)] = -20.0
-        p.primitives.write(rec)
+        ids = np.ascontiguousarray(np.asarray(ids, np.uint32))
+        if len(ids) == 0:
+            return
+        p = self.pipeline; dt = p.primitives.dtype
+        idb = self.device.create_buffer(size=ids.nbytes, usage=spy.BufferUsage.shader_resource, data=ids)
+        with p.commands.recording("kill_splats"):           # opacity of the listed records only, on the GPU
+            p.commands.dispatch(self.kern.scatter_field, "kill_splats", thread_count=[len(ids), 1, 1], ids=idb,
+                                dst=p.buffers.primitive.values.storage, stride=dt.itemsize // 4, offset=dt.fields["opacity"][1] // 4,
+                                value=-20.0, count=len(ids))
+        self._kill_ids = idb                                 # alive until the next kill (the dispatch may still be in flight)
 
     # ------------------------------------------------------------------ training
     def _lrs(self, step: int, final: tuple[int, int] | None):
@@ -192,22 +219,64 @@ class LiveTrainer:
         w = np.ones(len(ids)) if kind_weights is None else np.asarray(kind_weights, float)[np.asarray(self.kind)[ids]]
         pr = w / w.sum(); rid = ids[-recent_n:]; rw = w[-recent_n:]; rp = rw / rw.sum()
         p, t0 = self.pipeline, time.time()
+        if self.native is not None and not self.structure:
+            views = [int(self.rng.choice(rid, p=rp)) if recent_frac and self.rng.random() < recent_frac else int(self.rng.choice(ids, p=pr))
+                     for _ in range(n)]
+            self._step_native(views, final)
+            self.timing["train"] += time.time() - t0
+            return
         for _ in range(n):
             self.step_count += 1; s = self.step_count
             v = int(self.rng.choice(rid, p=rp)) if recent_frac and self.rng.random() < recent_frac else int(self.rng.choice(ids, p=pr))
             p.targets.select(self.targets[v])
+            score = self.structure and s >= self.densify_from and s % self.args.sad_accum_every == 0
+            dens = DensificationProperties(
+                structure_tensor_texture=self.sbuilder if score else None,
+                structure_kwargs=({"per_view_grad_thresh": self.args.sad_freq_grad_threshold * self.width * self.height * 3.0} if score else None),
+                track_blend_weight=False, track_screen_grad=True)
             ctx = IterationContextualVariables(
                 hardness_value=self.hardness.at(s), sh_degree=min(self.config.appearance.sh_degree, s // self.sh_band),
-                densification_variables=DensificationProperties(track_blend_weight=False, track_screen_grad=True))
+                densification_variables=dens)
             self.limiter.before_submit()
             p.train_step(self.cams[v], lrs=self._lrs(s, final), contextual=ctx)
             self.limiter.record(p.last_submit_id)
+            self._after_step(s, final)
+        self.timing["train"] += time.time() - t0 - 0.0
+
+    def _event_after(self, s: int, final) -> bool:
+        """Does step ``s`` end with host-side work (densify, or the final phase's mip-filter refresh)?"""
+        growing = final is None or (s - final[0]) <= 0.63 * final[1]
+        if not growing:
+            return self.pipeline.raster_config.mip_enabled and s % 100 == 0
+        return s >= self.densify_from and s % self.densify_every == 0
+
+    def _step_native(self, views: list[int], final) -> None:
+        """The steps of ``views`` in blocks on the native runner; a block ends at a densify / mip tick or a new SH band."""
+        dens = DensificationProperties(structure_tensor_texture=None, structure_kwargs=None, track_blend_weight=False, track_screen_grad=True)
+        i, n = 0, len(views)
+        while i < n:
+            s = self.step_count + 1
+            j = s                                   # last step of this block
+            while j < self.step_count + (n - i) and not self._event_after(j, final) and (j + 1) // self.sh_band == s // self.sh_band:
+                j += 1
+            steps = np.arange(s, j + 1)
+            shd = min(self.config.appearance.sh_degree, s // self.sh_band)
+            self.native.run_block(steps, np.asarray(views[i:i + len(steps)]), [self._lrs(int(k), final) for k in steps],
+                                  np.array([self.hardness.at(int(k)) for k in steps], np.float64), shd, dens, IterationContextualVariables)
+            self.step_count = j; i += len(steps)
+            self._after_step(j, final)
+
+    def _after_step(self, s: int, final) -> None:
+        p = self.pipeline
+        if True:
             growing = final is None or (s - final[0]) <= 0.63 * final[1]       # CLI: densify until 63% of the run, lr decays over all of it
             if not growing and p.raster_config.mip_enabled and s % 100 == 0:
                 p.mip_filter.compute()                                          # as the CLI after its last densify tick
             if growing and s >= self.densify_from and s % self.densify_every == 0:
                 t1 = time.time()
-                ev = IterationEvents(iteration=s, densify=True, opacity_reset=False, structure=False, preview=False, render_all=False,
+                self.ticks += 1
+                ev = IterationEvents(iteration=s, densify=True, opacity_reset=False,
+                                     structure=self.structure and self.ticks % self.structure_every_ticks == 0, preview=False, render_all=False,
                                      log=False, eval=False, psnr_curve=False, morton=False, mip_after_densify=p.raster_config.mip_enabled,
                                      mip_periodic=False, blend_prune=False)
                 if self._mip_views == 0 or len(self.cams) >= 1.25 * self._mip_views:
@@ -215,7 +284,6 @@ class LiveTrainer:
                 if self.n < self.max_splats:
                     out = self.densifier.run(s, ev, self.n); self.n = out.count
                 self.timing["densify"] += time.time() - t1
-        self.timing["train"] += time.time() - t0 - 0.0
 
     def invalidate_viewers(self) -> None:
         for v in self.viewers.values():
@@ -254,7 +322,15 @@ class LiveTrainer:
         return out
 
     def means(self) -> np.ndarray:
-        self.sync(); return self.pipeline.primitives.read()["mean"].copy()
+        n = self.count(); p = self.pipeline; dt = p.primitives.dtype
+        if n == 0:
+            return np.zeros((0, 3), np.float32)
+        out = self.device.create_buffer(size=n * 12, usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource)
+        with p.commands.recording("gather_means"):          # the means only (12 of 56 bytes a splat) for the readback
+            p.commands.dispatch(self.kern.gather_field, "gather_means", thread_count=[n * 3, 1, 1], src=p.buffers.primitive.values.storage,
+                                dst=out, stride=dt.itemsize // 4, offset=dt.fields["mean"][1] // 4, width=3, count=n)
+        self.sync()
+        return out.to_numpy().view(np.float32).reshape(n, 3).copy()
 
     # ---- rendering at other resolutions (preview window, held-out evaluation): a viewer-only pipeline per size, refreshed from the trainer
     def _viewer(self, w: int, h: int) -> TrainingPipeline:
