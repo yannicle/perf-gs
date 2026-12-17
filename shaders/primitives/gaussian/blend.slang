@@ -18,6 +18,7 @@ struct GaussianPrimitive : IBlendablePrimitive
     float  amplitude;               // splatAmplitude(opacity logit, Mip compensation)
     float  opacity;                 // pre-sigmoid logit
     float3 rgb;                     // this view's color
+    float  z;                       // view-space depth (DEPTH_CHANNEL)
 
     [Differentiable]
     float coverage(no_diff float2 pixel)
@@ -31,6 +32,11 @@ struct GaussianPrimitive : IBlendablePrimitive
         return rgb;
     }
 
+    float depth()
+    {
+        return z;
+    }
+
     // Non-differentiable constructor; gradients flow through coverage()/color() on the record.
     static GaussianPrimitive make(BlendData bd)
     {
@@ -40,6 +46,7 @@ struct GaussianPrimitive : IBlendablePrimitive
         g.amplitude = bd.amplitude;
         g.opacity = bd.opacity;
         g.rgb = bd.color;
+        g.z = bd.depth;
         return g;
     }
 
@@ -52,6 +59,7 @@ struct GaussianPrimitive : IBlendablePrimitive
         g.amplitude = 0.0;
         g.opacity = 0.0;
         g.rgb = float3(0.0);
+        g.z = 0.0;
         return g;
     }
 }

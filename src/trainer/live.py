@@ -44,13 +44,16 @@ class LiveTrainer:
                  extent: float = 3.0, max_splats: int = 1_500_000, preset: str = "balanced",
                  sh_degree: int | None = None, world_radius: float = 64.0, densify_every: int = 100,
                  densify_from: int = 300, lr_steps: int = 30_000, max_views: int = 4096, sh_band_steps: int = 750, structure_every_ticks: int = 3,
-                 extra_args: tuple[str, ...] = (), native: bool = False) -> None:
+                 extra_args: tuple[str, ...] = (), native: bool = False, depth_channel: bool = False,
+                 depth_weight: float = 0.0, depth_near: float = 0.25) -> None:
         argv = ["--scene", "-", "--preset", preset, "--downsample", "1", "--no-viewer", "--max-splats", str(max_splats),
                 "--densify-mode", "simple", "--densify-every", str(densify_every), "--densify-from", str(densify_from),
                 "--densify-to", str(10 ** 9), "--iters", str(lr_steps), "--position-lr-max-steps", str(lr_steps),
                 "--image-residency", "gpu", "--eval", "0", *extra_args]
         if sh_degree is not None:
             argv += ["--sh-degree", str(sh_degree)]
+        if depth_channel:
+            argv += ["--depth-channel", "--depth-near", str(depth_near)]
         self.args = args = parse_args(argv)
         self.width, self.height, self.extent = width, height, extent
         self.fx, self.fy, self.cx, self.cy = fx, fy, cx, cy
@@ -80,9 +83,18 @@ class LiveTrainer:
             "copy_floats": ("optimizers/grad_utils.slang", "copyFloatRange"),
             "scatter_field": ("live/live_utils.slang", "scatterFloatField"),
             "gather_field": ("live/live_utils.slang", "gatherFloatField"),
-            "copy_alpha": ("live/live_utils.slang", "copyAlpha")})
+            "copy_alpha": ("live/live_utils.slang", "copyAlpha"),
+            "copy_depth": ("live/live_utils.slang", "copyExpectedDepth")})
         self.cams: list[Camera] = []
         self.targets: list[spy.Texture] = []
+        # depth_channel: the expected-depth render, and with depth_weight > 0 the inverse-depth L1 against each view's depth
+        # (add_view(depth=...)). depth_weight is in the units of theta_live_splat.py's gsplat loss (0.8 L1 + 0.2 SSIM, both
+        # means, + w * mean inverse-depth L1); PERF-GS sums over pixels and channels, so it becomes 3 w (1 - ssim) / 0.8.
+        self.depth_channel = p.buffers.raster.output_depth is not None
+        self.depth_targets: list[spy.Texture | None] = []
+        self._zero_depth = p.targets.create_depth(np.zeros((height, width), np.float16)) if self.depth_channel else None
+        if self.depth_channel:
+            p.loss.config = replace(p.loss.config, depth_weight=3.0 * depth_weight * (1.0 - p.loss.config.ssim_weight) / 0.8)
         self.enabled: list[bool] = []
         self.kind: list[int] = []         # caller-defined class of each view (e.g. which rig view), for sampling weights
         self.viewers: dict[tuple[int, int], tuple] = {}   # (w, h) -> (viewer-only pipeline, step it last synced at)
@@ -142,14 +154,23 @@ class LiveTrainer:
         proj = _projection_matrix(self.fx, self.fy, self.cx, self.cy, self.width, self.height)
         return Camera(view_matrix=np.ascontiguousarray(w2c, np.float32), proj_matrix=proj, image_size=(self.width, self.height))
 
-    def add_view(self, image: np.ndarray, w2c: np.ndarray, mask: np.ndarray | None = None, kind: int = 0) -> int:
+    def target_depth(self, view: int) -> spy.Texture | None:
+        """The depth texture the loss compares view ``view`` against (all zero = none), or None without depth_channel."""
+        if not self.depth_channel:
+            return None
+        return self.depth_targets[view] if self.depth_targets[view] is not None else self._zero_depth
+
+    def add_view(self, image: np.ndarray, w2c: np.ndarray, mask: np.ndarray | None = None, kind: int = 0,
+                 depth: np.ndarray | None = None) -> int:
         """``image``: (H, W, 3) uint8 or float [0,1] sRGB RGB; ``w2c``: 4x4 world->camera (OpenCV axes);
-        ``mask``: optional (H, W) bool, False = pixel excluded from training (robot, people)."""
+        ``mask``: optional (H, W) bool, False = pixel excluded from training (robot, people);
+        ``depth``: optional (H, W) view-space depth in world units (<= 0 = unknown), for the depth loss."""
         if image.dtype != np.uint8:
             image = np.clip(np.rint(image * 255), 0, 255).astype(np.uint8)
         alpha = np.full(image.shape[:2] + (1,), 255, np.uint8) if mask is None else (mask[..., None].astype(np.uint8) * 255)
         tex = self.pipeline.targets.create(np.concatenate([image, alpha], -1))
         self.targets.append(tex); self.cams.append(self.camera(w2c)); self.enabled.append(True); self.kind.append(kind)
+        self.depth_targets.append(self.pipeline.targets.create_depth(depth) if self.depth_channel and depth is not None else None)
         return len(self.cams) - 1
 
     def set_pose(self, view_id: int, w2c: np.ndarray) -> None:
@@ -258,7 +279,7 @@ class LiveTrainer:
         for _ in range(n):
             self.step_count += 1; s = self.step_count
             v = int(self.rng.choice(rid, p=rp)) if recent_frac and self.rng.random() < recent_frac else int(self.rng.choice(ids, p=pr))
-            p.targets.select(self.targets[v])
+            p.targets.select(self.targets[v], depth=self.target_depth(v))
             score = self.structure and s >= self.densify_from and s % self.args.sad_accum_every == 0
             dens = DensificationProperties(
                 structure_tensor_texture=self.sbuilder if score else None,
@@ -331,19 +352,22 @@ class LiveTrainer:
         img = p.read_output_image()
         return img[..., :3], (img[..., 3] if img.shape[-1] > 3 else np.ones(img.shape[:2], np.float32))
 
-    def render_alpha(self, w2cs: np.ndarray, step: int = 1, start: int = 0) -> np.ndarray:
+    def render_alpha(self, w2cs: np.ndarray, step: int = 1, start: int = 0, depth: bool = False):
         """Alpha of the current splat from each of ``w2cs`` (n, 4, 4) at the training size, on the pixel grid ``start + step * k``:
-        (n, gh, gw). All views in one command buffer, one small readback (the RGBA texture readback per view costs ~10 ms)."""
+        (n, gh, gw). All views in one command buffer, one small readback (the RGBA texture readback per view costs ~10 ms).
+        With ``depth`` (depth_channel): (alpha, expected depth D/A) on the same grid."""
+        depth = depth and self.depth_channel
         from trainer.backend.render.rasterizer import COS4_SRGB_EXPONENT
         p = self.pipeline; ras = p.rasterizer; n = len(w2cs)
         gw, gh = (self.width - start + step - 1) // step, (self.height - start + step - 1) // step; cnt = gw * gh
         p.set_active_sh_degree(min(self.config.appearance.sh_degree, self.step_count // self.sh_band))
-        if getattr(self, "_alpha_cap", 0) != n * cnt:              # exact: to_numpy reads the whole buffer (~350 MB/s)
-            self._alpha_buf = self.device.create_buffer(size=n * cnt * 4, usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource
+        planes = 2 if depth else 1
+        if getattr(self, "_alpha_cap", 0) != planes * n * cnt:      # exact: to_numpy reads the whole buffer (~350 MB/s)
+            self._alpha_buf = self.device.create_buffer(size=planes * n * cnt * 4, usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource
                                                         | spy.BufferUsage.copy_source)
-            self._alpha_rb = self.device.create_buffer(size=n * cnt * 4, usage=spy.BufferUsage.copy_destination,
+            self._alpha_rb = self.device.create_buffer(size=planes * n * cnt * 4, usage=spy.BufferUsage.copy_destination,
                                                        memory_type=spy.MemoryType.read_back)       # host-readable, kept: no staging per call
-            self._alpha_cap = n * cnt
+            self._alpha_cap = planes * n * cnt
         with p.commands.recording("render_alpha"):
             enc = p.commands.batch.encoder
             for i, w2c in enumerate(w2cs):
@@ -360,9 +384,14 @@ class LiveTrainer:
                 p.commands.dispatch(self.kern.copy_alpha, "copy_alpha", thread_count=[gw, gh, 1],
                                     image=p.buffers.raster.output_image, dst=self._alpha_buf, offset=i * cnt,
                                     grid=spy.uint2(gw, gh), step=step, start=start)
-            enc.copy_buffer(self._alpha_rb, 0, self._alpha_buf, 0, n * cnt * 4)
+                if depth:
+                    p.commands.dispatch(self.kern.copy_depth, "copy_depth", thread_count=[gw, gh, 1],
+                                        image=p.buffers.raster.output_image, depth=p.buffers.raster.output_depth,
+                                        dst=self._alpha_buf, offset=(n + i) * cnt, grid=spy.uint2(gw, gh), step=step, start=start)
+            enc.copy_buffer(self._alpha_rb, 0, self._alpha_buf, 0, planes * n * cnt * 4)
         self.sync()
-        return self._alpha_rb.to_numpy().view(np.float32)[:n * cnt].reshape(n, gh, gw).copy()
+        out = self._alpha_rb.to_numpy().view(np.float32)[:planes * n * cnt].reshape(planes, n, gh, gw).copy()
+        return (out[0], out[1]) if depth else out[0]
 
     def state(self, bake: bool = False) -> dict:
         """Splat arrays. The trainer renders with Mip-Splatting's 3D filter (scale^2 += f^2, opacity *= coef3d); with ``bake`` the

@@ -132,6 +132,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--w-alpha", type=float, default=LossConfig.alpha_weight,
                     help="alpha loss weight; set > 0 for RGBA targets (e.g. 1.0)")
     _shared(parser, "lambda_ssim")
+    parser.add_argument("--depth-channel", action="store_true",
+                        help="render the expected depth too (output_depth) and allow --depth-weight; compiles DEPTH_CHANNEL")
+    parser.add_argument("--depth-weight", type=float, default=LossConfig.depth_weight,
+                        help="inverse-depth L1 of the expected depth against per-view target depth (needs --depth-channel)")
+    parser.add_argument("--depth-near", type=float, default=LossConfig.depth_near,
+                        help="target depths below this + 5 cm don't count in the depth loss")
     _shared(parser, "max_splats")
     _shared(parser, "final_splat_fraction")
     parser.add_argument("--max-sort-pairs", type=int, help="Training renderer's splat–tile pair capacity; defaults to a budget derived from --max-splats.")

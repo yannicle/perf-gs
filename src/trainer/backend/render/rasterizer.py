@@ -237,4 +237,6 @@ class Rasterizer(ComputePass):
                 raster_checkpoints=r.raster_checkpoints.storage,
                 output_image=r.output_image,
                 gaussian_count_per_pixel=r.gaussian_count_per_pixel,
+                **({"depth_checkpoints": r.depth_checkpoints.storage, "output_depth": r.output_depth}
+                   if r.output_depth is not None else {}),
                 extinction_hardness=contextual.hardness_value)

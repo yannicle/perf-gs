@@ -39,7 +39,7 @@ namespace nb = nanobind;
 
 namespace {
 
-enum LeafKind : int { DATA = 0, BUFFER = 1, TEXTURE = 2, DYN = 3, TARGET = 4 };
+enum LeafKind : int { DATA = 0, BUFFER = 1, TEXTURE = 2, DYN = 3, TARGET = 4, TARGET_DEPTH = 5 };
 enum ScalarCode : int { F32 = 0, I32 = 1, U32 = 2, BOOL32 = 3 };
 
 struct Leaf {
@@ -136,6 +136,11 @@ public:
         m_ops.at(op).leaves.push_back(leaf(uo, bri, bai, TARGET));
     }
 
+    void add_target_depth(int op, uint32_t uo, uint32_t bri, uint32_t bai)
+    {
+        m_ops.at(op).leaves.push_back(leaf(uo, bri, bai, TARGET_DEPTH));
+    }
+
     void set_camera_buffer(sgl::Buffer* b) { m_camera = b->rhi_buffer(); }
 
     size_t op_count() const { return m_ops.size(); }
@@ -145,6 +150,7 @@ public:
     void run(nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> cams,
              nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> tex,
              std::vector<sgl::Texture*> textures,
+             std::vector<sgl::Texture*> depth_textures,
              nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> dyn)
     {
         const size_t n = cams.shape(0), cam_floats = cams.shape(1), slots = dyn.shape(1);
@@ -152,6 +158,12 @@ public:
         if (!m_camera) throw std::runtime_error("pgs_native: no camera buffer");
         std::vector<Slang::ComPtr<rhi::ITexture>> tx;
         for (sgl::Texture* t : textures) tx.push_back(Slang::ComPtr<rhi::ITexture>(t->rhi_texture()));
+        std::vector<Slang::ComPtr<rhi::ITexture>> dx;
+        for (sgl::Texture* t : depth_textures) dx.push_back(Slang::ComPtr<rhi::ITexture>(t->rhi_texture()));
+        bool wants_depth = false;
+        for (const Op& op : m_ops)
+            for (const Leaf& l : op.leaves) wants_depth = wants_depth || l.kind == TARGET_DEPTH;
+        if (wants_depth && dx.size() != tx.size()) throw std::runtime_error("pgs_native: one target depth texture per target needed");
         for (size_t i = 0; i < n; ++i)
             if (tex(i) < 0 || size_t(tex(i)) >= tx.size()) throw std::runtime_error("pgs_native: texture index out of range");
         for (const Op& op : m_ops)
@@ -168,9 +180,10 @@ public:
             check(m_queue->createCommandEncoder(enc.writeRef()), "createCommandEncoder");
             check(enc->uploadBufferData(m_camera, 0, cam_floats * sizeof(float), cam + i * cam_floats), "uploadBufferData");
             rhi::ITexture* target = tx[ti[i]];
+            rhi::ITexture* target_depth = wants_depth ? dx[ti[i]].get() : nullptr;
             const double* d = dv + i * slots;
             for (const Op& op : m_ops)
-                record(enc, op, target, d);
+                record(enc, op, target, target_depth, d);
             Slang::ComPtr<rhi::ICommandBuffer> cb;
             check(enc->finish(cb.writeRef()), "finish");
             submit(cb);
@@ -207,7 +220,7 @@ private:
         check(ep->setData(l.offset, &raw, 4), "setData (dynamic)");
     }
 
-    void record(rhi::ICommandEncoder* enc, const Op& op, rhi::ITexture* target, const double* d)
+    void record(rhi::ICommandEncoder* enc, const Op& op, rhi::ITexture* target, rhi::ITexture* target_depth, const double* d)
     {
         rhi::IComputePassEncoder* pass = enc->beginComputePass();
         rhi::IShaderObject* root = pass->bindPipeline(op.pipeline);
@@ -219,6 +232,7 @@ private:
             case BUFFER: check(ep->setBinding(l.offset, rhi::Binding(l.buffer.get())), "setBinding (buffer)"); break;
             case TEXTURE: check(ep->setBinding(l.offset, rhi::Binding(l.texture.get())), "setBinding (texture)"); break;
             case TARGET: check(ep->setBinding(l.offset, rhi::Binding(target)), "setBinding (target)"); break;
+            case TARGET_DEPTH: check(ep->setBinding(l.offset, rhi::Binding(target_depth)), "setBinding (target depth)"); break;
             case DYN: write_dyn(ep, l, d[l.slot]); break;
             }
         }
@@ -409,9 +423,10 @@ NB_MODULE(pgs_native, m) {
         .def("add_texture", &Runner::add_texture)
         .def("add_dyn", &Runner::add_dyn)
         .def("add_target", &Runner::add_target)
+        .def("add_target_depth", &Runner::add_target_depth)
         .def("set_camera_buffer", &Runner::set_camera_buffer)
         .def("op_count", &Runner::op_count)
-        .def("run", &Runner::run, nb::arg("cams"), nb::arg("tex"), nb::arg("textures"), nb::arg("dyn"))
+        .def("run", &Runner::run, nb::arg("cams"), nb::arg("tex"), nb::arg("textures"), nb::arg("depth_textures"), nb::arg("dyn"))
         .def("wait", &Runner::wait)
         .def_prop_ro("submitted", &Runner::submitted);
 }

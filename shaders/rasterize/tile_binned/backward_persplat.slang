@@ -137,6 +137,9 @@ static const uint STAGED_PIXELS = TILE_AREA / BACKWARD_PIXEL_STRIDE;
 #endif
 
 groupshared uint2  gs_checkpoints[NUM_WARPS][STAGED_PIXELS]; // (T,RGB) as fp16
+#if DEPTH_CHANNEL
+groupshared float  gs_depth_checkpoints[NUM_WARPS][STAGED_PIXELS]; // D in front of the bucket (per-bucket backward only)
+#endif
 
 // Pixels the per-bucket backward advances together (independent scans that overlap their latency).
 static const int PIXELS_PER_STEP = 2;
@@ -524,6 +527,13 @@ void backwardRasterizePerBucket(
     RWStructuredBuffer<fixed_t> grad_2d_x_iter,
     RWStructuredBuffer<fixed_t> grad_2d_y_iter,
     RWStructuredBuffer<fixed_t> blend_weight_accum,
+#if DEPTH_CHANNEL
+    // Expected depth: D in front of each bucket, the rendered D, dL/dD, and the per-splat dL/dz.
+    StructuredBuffer<float> depth_checkpoints,
+    RWTexture2D<float> output_depth,
+    RWTexture2D<float> dL_dD_texture,
+    RWStructuredBuffer<fixed_t> grad_depth,
+#endif
     uniform uint track_blend_weight,
     uniform uint track_screen_grad,
     uniform uint pixel_phase,
@@ -589,6 +599,9 @@ void backwardRasterizePerBucket(
             uint p = stbnPixelAtSlot(stbn_table, stbn_base, k);
             gs_stbn_visit[warp_idx][k] = p;
             gs_checkpoints[warp_idx][k] = raster_checkpoints[cp_base + p];
+#if DEPTH_CHANNEL
+            gs_depth_checkpoints[warp_idx][k] = depth_checkpoints[cp_base + p];
+#endif
         }
     }
 #else
@@ -597,7 +610,12 @@ void backwardRasterizePerBucket(
     {
         uint cp_base = checkpointIndex(cp_bucket, 0u);
         for (uint k = lane; k < STAGED_PIXELS; k += RASTER_BUCKET_SIZE)
+        {
             gs_checkpoints[warp_idx][k] = raster_checkpoints[cp_base + phase + k * BACKWARD_PIXEL_STRIDE];
+#if DEPTH_CHANNEL
+            gs_depth_checkpoints[warp_idx][k] = depth_checkpoints[cp_base + phase + k * BACKWARD_PIXEL_STRIDE];
+#endif
+        }
     }
 #endif
     // RAW: the pixel loop reads checkpoints staged by other lanes; every warp must arrive first.
@@ -622,10 +640,12 @@ void backwardRasterizePerBucket(
     float  acc_absx = 0.0;
     float  acc_absy = 0.0;
     float  acc_weight = 0.0;
+    float  acc_depth = 0.0;      // dL/dz of this splat (DEPTH_CHANNEL)
 
     GaussianPrimitive prim = splat_valid ? GaussianPrimitive.make(blend_only_data)
                                          : GaussianPrimitive.none();
     float3 c_i = prim.color();
+    float  z_i = prim.depth();
 
     // hardness 1 = alpha-over, k > 1 sharpens extinction (core/compositor.slang).
     Compositor comp;
@@ -683,6 +703,9 @@ void backwardRasterizePerBucket(
         float dLdC_C_checkpoint[PIXELS_PER_STEP];
         float4 dLdC4[PIXELS_PER_STEP];
         float4 C_total[PIXELS_PER_STEP];
+        float dLdD[PIXELS_PER_STEP];         // dL/dD of the pixel (0 without DEPTH_CHANNEL)
+        float D_checkpoint[PIXELS_PER_STEP];
+        float D_total[PIXELS_PER_STEP];
         PixelStepVector T_step;
         PixelStepVector dLdC_weight;
         [unroll]
@@ -699,8 +722,17 @@ void backwardRasterizePerBucket(
                                         bucketWaveLane(index % RASTER_BUCKET_SIZE));
             dLdC4[j].rgb *= gain;
             C_total[j].rgb /= gain;  // Checkpoints and splat colors are in scene space.
-            dLdC_c[j] = dot(dLdC4[j].rgb, c_i);
-            dLdC_C_checkpoint[j] = dot(dLdC4[j].rgb, C_checkpoint[j]);
+#if DEPTH_CHANNEL
+            dLdD[j] = dL_dD_texture[pixel[j]];
+            D_checkpoint[j] = gs_depth_checkpoints[warp_idx][slot[j]];
+            D_total[j] = output_depth[pixel[j]];
+#else
+            dLdD[j] = 0.0; D_checkpoint[j] = 0.0; D_total[j] = 0.0;
+#endif
+            // Depth rides along as a fourth channel: every colour term below is a dot product with dL/dC,
+            // so it gains + dL/dD times the same depth quantity.
+            dLdC_c[j] = dot(dLdC4[j].rgb, c_i) + dLdD[j] * z_i;
+            dLdC_C_checkpoint[j] = dot(dLdC4[j].rgb, C_checkpoint[j]) + dLdD[j] * D_checkpoint[j];
 
             alpha[j] = 0.0;
             alpha_unclamped[j] = false;
@@ -740,6 +772,8 @@ void backwardRasterizePerBucket(
 #else
             float3 contrib = c_i * alpha_T;
             float3 C_in_front = C_checkpoint[j] + bucketPrefixSum(contrib);
+            float D_contrib = z_i * alpha_T;
+            float D_in_front = D_checkpoint[j] + bucketPrefixSum(D_contrib);
 #endif
 
             if (contributes[j])
@@ -747,17 +781,20 @@ void backwardRasterizePerBucket(
                 float  T_final = 1.0 - C_total[j].a;
 
                 acc_color += dLdC4[j].rgb * alpha_T;
+                acc_depth += dLdD[j] * alpha_T;
                 acc_weight += alpha_T;
 
 #if BACKWARD_BLEND_SCAN_MODE == 0
-                float dLdC_Cbehind = dot(dLdC4[j].rgb, C_total[j].rgb) - dLdC_C_in_front - dLdC_contrib;
+                float dLdC_Cbehind = dot(dLdC4[j].rgb, C_total[j].rgb) + dLdD[j] * D_total[j]
+                                     - dLdC_C_in_front - dLdC_contrib;
                 float dL_dalpha = comp.coverageGrad(alpha[j], dLdC_c[j], T_i, dLdC_Cbehind, dLdC4[j].a,
                                                     T_final);
 #else
                 // C_total = C_in_front + contrib + C_behind.
                 float3 C_behind = C_total[j].rgb - C_in_front - contrib;
+                float D_behind = D_total[j] - D_in_front - D_contrib;
                 float dL_dalpha = comp.coverageGrad(alpha[j], dLdC_c[j], T_i,
-                                                    dot(dLdC4[j].rgb, C_behind), dLdC4[j].a, T_final);
+                                                    dot(dLdC4[j].rgb, C_behind) + dLdD[j] * D_behind, dLdC4[j].a, T_final);
 #endif
                 var dp_prim = diffPair(prim);
                 bwd_diff(primitiveCoverage<GaussianPrimitive>)(
@@ -790,6 +827,7 @@ void backwardRasterizePerBucket(
             acc_amplitude *= s;
             acc_opacity *= s;
             acc_color  *= s;
+            acc_depth  *= s;
             acc_absx *= s;
             acc_absy *= s;
             acc_weight *= s;
@@ -811,6 +849,10 @@ void backwardRasterizePerBucket(
         InterlockedAdd(grad_color_r[g_idx], toFixed(acc_color.x));
         InterlockedAdd(grad_color_g[g_idx], toFixed(acc_color.y));
         InterlockedAdd(grad_color_b[g_idx], toFixed(acc_color.z));
+#if DEPTH_CHANNEL
+        if (acc_depth != 0.0)
+            InterlockedAdd(grad_depth[g_idx], toFixed(acc_depth));
+#endif
         if (track_screen_grad != 0u)
         {
             InterlockedAdd(grad_2d_x_iter[g_idx], toFixed(acc_absx));

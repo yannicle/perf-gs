@@ -26,6 +26,9 @@ void projectionBackward(
     RWStructuredBuffer<fixed_t> grad_amplitude,
     // The blend backward already added any direct (opaque_core falloff) term; this adds the amplitude's.
     RWStructuredBuffer<fixed_t> grad_opacity,
+#if DEPTH_CHANNEL
+    RWStructuredBuffer<fixed_t> grad_depth,     // dL/dz (view-space depth) from the expected-depth loss; reset here too
+#endif
     // 3D parameter gradients (this kernel is the sole writer per gaussian).
     RWStructuredBuffer<fixed_t> grad_mean_x,
     RWStructuredBuffer<fixed_t> grad_mean_y,
@@ -55,8 +58,14 @@ void projectionBackward(
     fixed_t seed_mean_x = grad_mean2d_x[gid], seed_mean_y = grad_mean2d_y[gid];
     fixed_t seed_conic_a = grad_conic_a[gid], seed_conic_b = grad_conic_b[gid];
     fixed_t seed_conic_c = grad_conic_c[gid], seed_amplitude = grad_amplitude[gid];
+#if DEPTH_CHANNEL
+    fixed_t seed_depth = grad_depth[gid];
+    if (seed_depth != fixed_t(0)) grad_depth[gid] = fixed_t(0);
+#else
+    fixed_t seed_depth = fixed_t(0);
+#endif
     // Reset for the next step; untouched slots are already zero, so no capacity-wide clear is needed.
-    if ((seed_mean_x | seed_mean_y | seed_conic_a | seed_conic_b | seed_conic_c | seed_amplitude)
+    if ((seed_mean_x | seed_mean_y | seed_conic_a | seed_conic_b | seed_conic_c | seed_amplitude | seed_depth)
         != fixed_t(0))
     {
         grad_mean2d_x[gid] = fixed_t(0); grad_mean2d_y[gid] = fixed_t(0);
@@ -97,10 +106,10 @@ void projectionBackward(
         grad_opacity[gid] += toFixed(dp_logit.d);
     }
 
-    // Depth/det seeds are 0; the projectModel wrapper exists because interface methods aren't bwd_diff-able.
+    // The det seed is 0 (the depth seed too without DEPTH_CHANNEL); the projectModel wrapper exists because interface methods aren't bwd_diff-able.
     bwd_diff(projectModel<GaussianModel>)(
         dp_model, camera[0], f3d, kernel_size, mip_enabled,
-        grad_mean2d, dp_cov2d.d, 0.0, 0.0, dp_comp.d);
+        grad_mean2d, dp_cov2d.d, fromFixed(seed_depth), 0.0, dp_comp.d);
 
     // Sole writer, so a plain store; later regularization/Adam dispatches InterlockedAdd on top.
     grad_mean_x[gid] = toFixed(dp_model.d.mean.x);

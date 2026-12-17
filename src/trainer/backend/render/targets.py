@@ -35,6 +35,7 @@ class TargetImages:
         self.width = width
         self.height = height
         self.active: spy.Texture = owned
+        self.active_depth: spy.Texture | None = None   # DEPTH_CHANNEL: the target depth of the active view (None: none)
         self._pending: np.ndarray | None = None
         self._structure: spy.Texture | None = None
 
@@ -70,8 +71,18 @@ class TargetImages:
         """A new target texture from ``(H, W, 3)`` RGB or ``(H, W, 4)`` RGBA."""
         return self.upload(self.pack(image))
 
-    def select(self, target: spy.Texture | np.ndarray) -> None:
-        """Bind a pre-uploaded texture, or stream a packed image with the next loss."""
+    def create_depth(self, depth: np.ndarray) -> spy.Texture:
+        """A target depth texture (r16f, metres of view-space depth, <= 0 = unknown) from ``(H, W)``."""
+        assert depth.shape == (self.height, self.width), f"depth shape {depth.shape} != ({self.height}, {self.width})"
+        texture = self._device.create_texture(type=spy.TextureType.texture_2d, format=spy.Format.r16_float,
+                                              width=self.width, height=self.height, usage=_TEXTURE_USAGE,
+                                              label="target_depth_cached")
+        texture.copy_from_numpy(np.ascontiguousarray(depth, np.float16))
+        return texture
+
+    def select(self, target: spy.Texture | np.ndarray, depth: spy.Texture | None = None) -> None:
+        """Bind a pre-uploaded texture, or stream a packed image with the next loss; ``depth``: its target depth."""
+        self.active_depth = depth
         if isinstance(target, np.ndarray):
             self._pending = target
             self.active = self._owned

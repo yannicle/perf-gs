@@ -53,3 +53,22 @@ void copyAlpha(
     if (dtid.x >= grid.x || dtid.y >= grid.y) return;
     dst[offset + dtid.y * grid.x + dtid.x] = image[start + step * dtid.xy].w;
 }
+
+// dst[offset + y * grid.x + x] = expected depth D / A at image[start + step * (x, y)] (0 where A is ~0), DEPTH_CHANNEL renders.
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void copyExpectedDepth(
+    uint3 dtid: SV_DispatchThreadID,
+    RWTexture2D<float4> image,
+    RWTexture2D<float> depth,
+    RWStructuredBuffer<float> dst,
+    uniform uint offset,
+    uniform uint2 grid,
+    uniform uint step,
+    uniform uint start)
+{
+    if (dtid.x >= grid.x || dtid.y >= grid.y) return;
+    uint2 p = start + step * dtid.xy;
+    float a = image[p].w;
+    dst[offset + dtid.y * grid.x + dtid.x] = a > 1e-4 ? depth[p] / a : 0.0;
+}

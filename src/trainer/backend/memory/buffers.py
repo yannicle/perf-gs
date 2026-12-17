@@ -39,6 +39,19 @@ ETA_ACCUM_COMPONENTS = ("n_high", "n_low", "max_x", "max_y", "max_z")
 DEFAULT_MAX_SORT_PAIRS = 16_776_960
 
 
+# Devices whose shaders were compiled with DEPTH_CHANNEL (the expected-depth render and loss): every pipeline on
+# such a device binds the depth resources, viewers included. Set by the device factory.
+_DEPTH_CHANNEL_DEVICES: set[int] = set()
+
+
+def set_depth_channel(device) -> None:
+    _DEPTH_CHANNEL_DEVICES.add(id(device))
+
+
+def depth_channel(device) -> bool:
+    return id(device) in _DEPTH_CHANNEL_DEVICES
+
+
 def ceil_div(a: int, b: int) -> int:
     return (a + b - 1) // b
 
@@ -156,6 +169,9 @@ class RasterResources:
     cluster_visible: spy.NDBuffer
     cluster_aabb_min: spy.NDBuffer | None = None
     cluster_aabb_max: spy.NDBuffer | None = None
+    # DEPTH_CHANNEL: D = sum(w_i T_i z_i) per pixel (r32f) and D in front of each bucket (as raster_checkpoints)
+    output_depth: spy.Texture | None = None
+    depth_checkpoints: spy.NDBuffer | None = None
 
 
 @dataclass
@@ -174,6 +190,7 @@ class GradientResources:
     seeds: dict[str, spy.NDBuffer]    # GRAD_2D_SEED_COMPONENTS, blend -> projection
     screen_x: spy.NDBuffer            # this step's screen-space gradient
     screen_y: spy.NDBuffer
+    depth: spy.NDBuffer | None = None   # DEPTH_CHANNEL: dL/dz per splat, blend backward -> projection backward
 
     def param_kwargs(self) -> dict:
         return {f"grad_{name}": buffer.storage for name, buffer in self.params.items()}
@@ -189,6 +206,8 @@ class LossResources:
     ssim_m1: spy.Texture
     ssim_m2: spy.Texture
     ssim_m3: spy.Texture
+    target_depth: spy.Texture | None = None    # DEPTH_CHANNEL: placeholder target depth (r16f, 0 = unknown)
+    depth_gradient: spy.Texture | None = None  # DEPTH_CHANNEL: dL/dD (r32f)
 
 
 @dataclass
@@ -473,6 +492,7 @@ def allocate(
     )
     output_image = allocator.tex(spy.Format.rgba32_float, "output_image")
     gaussian_count_per_pixel = allocator.tex(spy.Format.r32_uint, "gaussian_count_per_pixel")
+    depth = depth_channel(device)
 
     loss = LossResources(
         target_image=allocator.tex(spy.Format.rgba8_unorm, "target_image"),
@@ -480,6 +500,8 @@ def allocate(
         ssim_m1=allocator.tex(spy.Format.rgba32_float, "ssim_m1"),
         ssim_m2=allocator.tex(spy.Format.rgba32_float, "ssim_m2"),
         ssim_m3=allocator.tex(spy.Format.rgba32_float, "ssim_m3"),
+        target_depth=allocator.tex(spy.Format.r16_float, "target_depth") if depth else None,
+        depth_gradient=allocator.tex(spy.Format.r32_float, "dL_dD") if depth else None,
     )
     grad_params = {name: allocator.fixed_buffer(f"grad_buffers[{name}]", max_splats)
                    for name in GRAD_SCALAR_COMPONENTS}
@@ -494,6 +516,7 @@ def allocate(
         params=grad_params, seeds=grad_seeds,
         screen_x=allocator.fixed_buffer("grad_2d_x_iter", max_splats),
         screen_y=allocator.fixed_buffer("grad_2d_y_iter", max_splats),
+        depth=allocator.fixed_buffer("grad_depth", max_splats) if depth else None,
     )
     filter_3d = allocator.typed_buffer("primitive.filter_3d", "float", max_splats)
     primitive = PrimitiveStorage(primitive_values, active_count, filter_3d, types.gaussian_layout)
@@ -570,6 +593,9 @@ def allocate(
         cluster_aabb_min=allocator.typed_buffer("cluster_aabb_min", "float4", max_clusters),
         cluster_aabb_max=allocator.typed_buffer("cluster_aabb_max", "float4", max_clusters),
         cluster_visible=_all_clusters_visible(allocator, max_splats),
+        output_depth=allocator.tex(spy.Format.r32_float, "output_depth") if depth else None,
+        depth_checkpoints=(allocator.typed_buffer("depth_checkpoints", "float", max_buckets * TILE_AREA)
+                           if depth else None),
     )
 
     active_count.copy_from_numpy(np.zeros(1, dtype=np.uint32))
@@ -637,6 +663,9 @@ def allocate_viewer(
         output_image=output_image,
         gaussian_count_per_pixel=gaussian_count_per_pixel,
         cluster_visible=_all_clusters_visible(allocator, max_splats),
+        output_depth=allocator.tex(spy.Format.r32_float, "output_depth") if depth_channel(device) else None,
+        depth_checkpoints=(allocator.typed_buffer("depth_checkpoints", "float", max_buckets * TILE_AREA)
+                           if depth_channel(device) else None),
     )
 
     sh = None
@@ -695,6 +724,8 @@ class _AllocationCounter:
             spy.Format.rgba32_float: 16,
             spy.Format.rgba8_unorm: 4,
             spy.Format.r32_uint: 4,
+            spy.Format.r32_float: 4,
+            spy.Format.r16_float: 2,
         }[fmt]
 
 

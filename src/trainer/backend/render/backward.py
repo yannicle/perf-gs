@@ -79,6 +79,7 @@ class RasterBackward(ComputePass):
         self.per_bucket = per_bucket
         self._stbn_compacted = stbn_compacted
         self._pixel_phase = 0   # rotates the visited pixel subset (BACKWARD_PIXEL_STRIDE > 1)
+        self.depth_gradient = None   # DEPTH_CHANNEL: the loss's dL/dD texture (set by the pipeline)
 
     def tracks_screen_gradient(self, contextual: IterationContextualVariables) -> bool:
         """Whether this step writes the per-step screen gradient (the per-pixel backward always does)."""
@@ -160,16 +161,22 @@ class RasterBackward(ComputePass):
                     live_bucket_total=live.live_bucket_total.storage,
                     dispatch_args=live.dispatch_args.storage,
                     max_buckets=max_raster_buckets(self._max_sort_pairs, num_tiles))
+            depth = ({"depth_checkpoints": r.depth_checkpoints.storage, "output_depth": r.output_depth,
+                      "dL_dD_texture": self.depth_gradient, "grad_depth": self._gradients.depth.storage}
+                     if r.output_depth is not None else {})
             self._dispatch_indirect(k.backward_persbucket, "backward_persbucket",
                 args_buf=live.dispatch_args,
                 live_buckets=live.live_buckets.storage,
                 live_bucket_total=live.live_bucket_total.storage,
                 **self._blend_kwargs(),
+                **depth,
                 **tracking,
                 pixel_phase=self._pixel_phase,
                 **backward_stbn,
                 extinction_hardness=hardness)
         else:
+            if r.output_depth is not None:
+                raise RuntimeError("DEPTH_CHANNEL needs the per-bucket backward")
             self._dispatch(k.backward_persplat, "backward_persplat",
                 thread_count=[num_tiles * TILE_AREA, 1, 1],
                 **self._blend_kwargs(),
@@ -188,6 +195,7 @@ class RasterBackward(ComputePass):
             num_gaussians_counter=self._primitive.active_count.storage,
             camera=self._rasterizer.camera_buffer,
             **self._gradients.seed_kwargs(),
+            **({"grad_depth": self._gradients.depth.storage} if self._gradients.depth is not None else {}),
             grad_opacity=grads["opacity"].storage,
             grad_mean_x=grads["mean_x"].storage,
             grad_mean_y=grads["mean_y"].storage,

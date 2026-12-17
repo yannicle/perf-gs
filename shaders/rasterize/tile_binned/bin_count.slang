@@ -88,6 +88,7 @@ void binCount(
     bd.amplitude = splatAmplitude(g.opacity, comp);
     bd.color = shDC(g.sh0);
     bd.opacity = g.opacity;
+    bd.depth = depth_vs;
     blend_data[gid] = bd;
 
     if (depth_vs < z_near) return;

@@ -194,6 +194,7 @@ class TrainingPipeline:
             scan=self.scan, capacity=capacity, max_sort_pairs=self.max_sort_pairs,
             per_splat=self.use_persplat_backward, per_bucket=self.use_flat_bucket_backward,
             stbn_compacted=self.stbn_config.backward_compacted)
+        self.backward.depth_gradient = b.loss.depth_gradient
         self.regularizer = Regularizer(
             commands, kernels, primitive=b.primitive, gradients=b.gradients,
             cluster_visible=visible, config=self.regularization_config, capacity=capacity)
@@ -312,6 +313,10 @@ class TrainingPipeline:
         self.loss.record(rendered=self.buffers.raster.output_image,
                          target=self.targets.active,
                          stbn_kwargs=self._stbn_kwargs(contextual))
+        if self.buffers.raster.output_depth is not None:
+            self.loss.record_depth(rendered=self.buffers.raster.output_image,
+                                   rendered_depth=self.buffers.raster.output_depth,
+                                   target=self.targets.active, target_depth=self.targets.active_depth)
 
     def record_backward(self, contextual: IterationContextualVariables) -> None:
         self.backward.record(contextual, self._stbn_kwargs(contextual))

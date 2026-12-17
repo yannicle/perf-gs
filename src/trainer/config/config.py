@@ -59,6 +59,10 @@ class LossConfig:
     l2_weight: float = 0.0
     # Target pixels with alpha below this get no gradient (0 = off); the live trainer masks the robot / people this way.
     mask_thresh: float = 0.0
+    # DEPTH_CHANNEL: weight of the inverse-depth L1 on the expected depth D/A against the target depth (sum over pixels,
+    # as the photometric loss; 0 = off) and the nearest target depth that counts
+    depth_weight: float = 0.0
+    depth_near: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -155,6 +159,8 @@ class ShaderSpecialization:
     splat_kernel: SplatKernel = SplatKernel.GAUSSIAN
     splat_profile_power: float = 1.0
     splat_profile_onset: float = 0.0
+    # The expected-depth render (output_depth) and the depth loss (DEPTH_CHANNEL): one more channel through the blend.
+    depth_channel: bool = False
 
 
 @dataclass(frozen=True)

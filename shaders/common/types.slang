@@ -26,6 +26,7 @@ struct BlendData
     float  amplitude;       // splatAmplitude(opacity logit, Mip compensation)
     float3 color;           // this view's color: shDC(sh0), or the SH evaluation
     float  opacity;         // == Gaussian3D.opacity (pre-sigmoid logit); shapes opaque_core only
+    float  depth;           // == Projected2DGaussian.depth_vs (DEPTH_CHANNEL: the expected-depth render and its loss)
 };
 
 #endif // TRAINER_TYPES_SLANG

@@ -143,14 +143,14 @@ class NativeStepper:
                        color=_tag(_TagF, lrs.color, LR_COLOR), sh_rest=_tag(_TagF, lrs.sh_rest, LR_SH))
         ctx = ctx_cls(hardness_value=_tag(_TagF, hardness, HARDNESS), sh_degree=int(sh_degree), densification_variables=dens)
         opt, bwd, ras = p.optimizer, p.backward, p.rasterizer
-        saved = (opt.step_count, bwd._pixel_phase, p.targets.active, p.targets._pending,
+        saved = (opt.step_count, bwd._pixel_phase, p.targets.active, p.targets._pending, p.targets.active_depth,
                  p.extinction_hardness, p.active_sh_degree)
         batch = _TraceBatch()
         ras.upload_camera = lambda camera: None          # the plan uploads the camera
         try:
             p.set_extinction_hardness(hardness)
             p.set_active_sh_degree(sh_degree)
-            p.targets.select(t.targets[view])
+            p.targets.select(t.targets[view], depth=t.target_depth(view))
             with p.commands.attached(batch):
                 p.record_forward(t.cams[view], ctx)
                 p.record_loss(ctx)
@@ -159,12 +159,12 @@ class NativeStepper:
                 p.optimizer.record(lr_t, ctx.sh_degree)
         finally:
             del ras.upload_camera
-            (opt.step_count, bwd._pixel_phase, p.targets.active, p.targets._pending,
+            (opt.step_count, bwd._pixel_phase, p.targets.active, p.targets._pending, p.targets.active_depth,
              p.extinction_hardness, p.active_sh_degree) = saved
-        target = t.targets[view]
-        return [self._leaves(op, target) for op in batch.ops]
+        target, target_depth = t.targets[view], t.target_depth(view)
+        return [self._leaves(op, target, target_depth) for op in batch.ops]
 
-    def _leaves(self, op, target) -> tuple:
+    def _leaves(self, op, target, target_depth=None) -> tuple:
         kernel, marker, threads, args_buf, offset, kwargs = op
         out = []
 
@@ -180,7 +180,12 @@ class NativeStepper:
                 slot = PIXEL_PHASE
             v = _storage(v)
             if isinstance(v, spy.Texture):
-                out.append((path, "target" if v is target else "tex", None if v is target else v))
+                if v is target:
+                    out.append((path, "target", None))
+                elif target_depth is not None and v is target_depth:
+                    out.append((path, "target_depth", None))
+                else:
+                    out.append((path, "tex", v))
             elif isinstance(v, spy.Buffer):
                 out.append((path, "buf", v))
             elif slot is not None:
@@ -232,6 +237,8 @@ class NativeStepper:
                     R.add_texture(i, uo, bri, bai, v)
                 elif kind == "target":
                     R.add_target(i, uo, bri, bai)
+                elif kind == "target_depth":
+                    R.add_target_depth(i, uo, bri, bai)
                 else:
                     if count != 1 or scalar not in self._dyn_code:
                         raise RuntimeError(f"native trace: dynamic argument {'.'.join(path)} is not a 32-bit scalar")
@@ -285,6 +292,7 @@ class NativeStepper:
         self.load(ops)
         uniq, tex_idx = np.unique(np.asarray(views, np.int64), return_inverse=True)
         textures = [t.targets[int(v)] for v in uniq]
+        depth_textures = [t.target_depth(int(v)) for v in uniq] if t.depth_channel else []
         cams = np.stack([self.camera_floats(int(v)) for v in views]).astype(np.float32)
         a0 = p.optimizer.step_count
         astep = a0 + 1 + np.arange(n, dtype=np.float64)
@@ -302,10 +310,10 @@ class NativeStepper:
         dyn[:, PIXEL_PHASE] = p.backward._pixel_phase + np.arange(n)
         # one queue: Python's submits before this block run first, its next ones after it (no wait needed);
         # the runner keeps at most 5 of its own in flight across blocks
-        self.runner.run(np.ascontiguousarray(cams), tex_idx.astype(np.int32), textures, np.ascontiguousarray(dyn))
+        self.runner.run(np.ascontiguousarray(cams), tex_idx.astype(np.int32), textures, depth_textures, np.ascontiguousarray(dyn))
         # host state as if Python had recorded the steps
         p.optimizer.step_count = a0 + n
         p.backward._pixel_phase += n
         p.set_extinction_hardness(float(hardness[-1]))
         p.set_active_sh_degree(sh_degree)
-        p.targets.select(t.targets[int(views[-1])])
+        p.targets.select(t.targets[int(views[-1])], depth=t.target_depth(int(views[-1])))

@@ -38,6 +38,8 @@ def shader_defines(spec: ShaderSpecialization) -> dict[str, str] | None:
         defines["SPLAT_PROFILE_POWER"] = repr(float(spec.splat_profile_power))
     if spec.splat_profile_onset != 0.0:
         defines["SPLAT_PROFILE_ONSET"] = repr(float(spec.splat_profile_onset))
+    if spec.depth_channel:
+        defines["DEPTH_CHANNEL"] = "1"
     return defines or None
 
 
@@ -52,6 +54,9 @@ def create_training_device(args: argparse.Namespace) -> spy.Device:
         shader_debug_info=args.profile_run,
         defines=shader_defines(shader_specialization(args)),
     )
+    if shader_specialization(args).depth_channel:
+        from trainer.backend.memory.buffers import set_depth_channel
+        set_depth_channel(device)
     if args.profile_run:
         print("[profile-run] shaders compiled with source-level debug info "
               "(SPIR-V NonSemantic.Shader.DebugInfo) for Nsight correlation.")
