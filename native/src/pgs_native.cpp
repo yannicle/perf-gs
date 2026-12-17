@@ -28,6 +28,9 @@
 
 #include <cstring>
 #include <deque>
+#include <mutex>
+#include <immintrin.h>
+#include <thread>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -288,7 +291,93 @@ std::tuple<uint32_t, uint32_t, uint32_t, int, int, uint32_t, size_t> resolve(sgl
 }
 }
 
+namespace {
+// Copy out of uncached (write-combining) mapped memory: streaming loads (MOVNTDQA) fetch whole lines, a plain memcpy is ~0.6 GB/s.
+__attribute__((target("sse4.1"))) void copy_from_uncached(uint8_t* dst, const uint8_t* src, size_t n)
+{
+    size_t i = 0;
+    while (i < n && (reinterpret_cast<uintptr_t>(src + i) & 15)) { dst[i] = src[i]; ++i; }
+    for (; i + 64 <= n; i += 64) {
+        __m128i a = _mm_stream_load_si128((__m128i*)(src + i)), b = _mm_stream_load_si128((__m128i*)(src + i + 16));
+        __m128i c = _mm_stream_load_si128((__m128i*)(src + i + 32)), d = _mm_stream_load_si128((__m128i*)(src + i + 48));
+        _mm_storeu_si128((__m128i*)(dst + i), a); _mm_storeu_si128((__m128i*)(dst + i + 16), b);
+        _mm_storeu_si128((__m128i*)(dst + i + 32), c); _mm_storeu_si128((__m128i*)(dst + i + 48), d);
+    }
+    for (; i < n; ++i) dst[i] = src[i];
+}
+
+// The same over several threads (uncached reads are bound by the outstanding requests per core).
+void copy_from_uncached_mt(uint8_t* dst, const uint8_t* src, size_t n)
+{
+    const size_t chunk = 4 << 20;
+    int t = int(std::min<size_t>(8, (n + chunk - 1) / chunk));
+    if (t <= 1) { copy_from_uncached(dst, src, n); return; }
+    size_t per = (n / t + 63) / 64 * 64;
+    std::vector<std::thread> th;
+    for (int k = 1; k < t; ++k) {
+        size_t b = per * k, e = std::min(n, b + per);
+        if (b < e) th.emplace_back(copy_from_uncached, dst + b, src + b, e - b);
+    }
+    copy_from_uncached(dst, src, std::min(n, per));
+    for (auto& x : th) x.join();
+}
+
+// Fast readback of a device-local buffer range into a numpy array: GPU copy into a host-readable staging buffer kept here,
+// wait, map, memcpy, all with the GIL released (slangpy's to_numpy reads at ~0.3 GB/s and holds the GIL).
+class Downloader {
+public:
+    explicit Downloader(sgl::Device* device)
+    {
+        m_device = device->rhi_device();
+        m_queue = device->rhi_graphics_queue();
+    }
+
+    void download(sgl::Buffer* src, uint64_t src_offset, nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> out)
+    {
+        const uint64_t size = out.shape(0);
+        if (src_offset + size > src->size()) throw std::runtime_error("pgs_native: download range beyond the buffer");
+        if (size == 0) return;
+        Slang::ComPtr<rhi::IBuffer> sb(src->rhi_buffer());
+        uint8_t* dst = out.data();
+        nb::gil_scoped_release nogil;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_capacity < size) {
+            rhi::BufferDesc bd{};
+            bd.size = size; bd.memoryType = rhi::MemoryType::ReadBack; bd.usage = rhi::BufferUsage::CopyDestination;
+            m_staging = nullptr;
+            check(m_device->createBuffer(bd, nullptr, m_staging.writeRef()), "createBuffer (staging)");
+            m_capacity = size;
+        }
+        Slang::ComPtr<rhi::ICommandEncoder> enc;
+        check(m_queue->createCommandEncoder(enc.writeRef()), "createCommandEncoder");
+        enc->copyBuffer(m_staging, 0, sb, src_offset, size);
+        Slang::ComPtr<rhi::ICommandBuffer> cb;
+        check(enc->finish(cb.writeRef()), "finish");
+        rhi::ICommandBuffer* cbp = cb.get();
+        rhi::SubmitDesc sd{};
+        sd.commandBuffers = &cbp; sd.commandBufferCount = 1;
+        check(m_queue->submit(sd), "submit");
+        check(m_queue->waitOnHost(), "waitOnHost");
+        void* p = nullptr;
+        check(m_device->mapBuffer(m_staging, rhi::CpuAccessMode::Read, &p), "mapBuffer");
+        copy_from_uncached_mt(dst, static_cast<const uint8_t*>(p), size);
+        m_device->unmapBuffer(m_staging);
+    }
+
+private:
+    Slang::ComPtr<rhi::IDevice> m_device;
+    Slang::ComPtr<rhi::ICommandQueue> m_queue;
+    Slang::ComPtr<rhi::IBuffer> m_staging;
+    uint64_t m_capacity = 0;
+    std::mutex m_mutex;
+};
+}
+
 NB_MODULE(pgs_native, m) {
+    nb::class_<Downloader>(m, "Downloader")
+        .def(nb::init<sgl::Device*>(), nb::arg("device"))
+        .def("download", &Downloader::download, nb::arg("src"), nb::arg("src_offset"), nb::arg("out"),
+             "out (uint8, 1-D) <- src[src_offset : src_offset + len(out)], GIL released");
     m.def("resolve", &resolve, nb::arg("device"), nb::arg("kernel"), nb::arg("path"));
     m.attr("KIND_SCALAR") = int(slang::TypeReflection::Kind::Scalar);
     m.attr("KIND_VECTOR") = int(slang::TypeReflection::Kind::Vector);

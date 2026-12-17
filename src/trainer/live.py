@@ -107,6 +107,35 @@ class LiveTrainer:
             from trainer.native_step import NativeStepper, load_native
             mod = load_native()
             self.native = NativeStepper(self, mod) if mod is not None else None
+            if mod is not None:
+                self._install_fast_reads(mod)
+
+    def _install_fast_reads(self, native) -> None:
+        """Readbacks of the live range only, through the native downloader (GPU copy, streaming loads, GIL released; ~6 GB/s
+        against ~0.3 GB/s for slangpy's to_numpy, which also reads the whole capacity)."""
+        from trainer.backend.memory.primitive_io import unpack_features_rest
+        dl = self._dl = native.Downloader(self.device); prim = self.pipeline.primitives
+
+        def download(ndbuf, nbytes: int) -> np.ndarray:
+            out = np.empty(nbytes, np.uint8)
+            dl.download(ndbuf.storage if hasattr(ndbuf, "storage") else ndbuf, 0, out)
+            return out
+
+        def read() -> np.ndarray:
+            n = prim.count()
+            return download(prim.storage.values, n * prim.dtype.itemsize).view(prim.dtype)
+
+        def read_features_rest(n: int) -> np.ndarray:
+            packed = download(prim.sh.features_rest, n * prim.sh.feat_uints * 4).view(np.uint32)
+            return unpack_features_rest(packed, n, prim.sh.rest_floats)
+        prim.read, prim.read_features_rest = read, read_features_rest
+        self._download = download
+
+    def _filter_3d(self, n: int) -> np.ndarray:
+        buf = self.pipeline.buffers.primitive.filter_3d
+        if getattr(self, "_download", None) is not None:
+            return self._download(buf, n * 4).view(np.float32)
+        return buf.to_numpy().view(np.float32)[:n]
 
     # ------------------------------------------------------------------ views
     def camera(self, w2c: np.ndarray) -> Camera:
@@ -347,13 +376,30 @@ class LiveTrainer:
         if p.buffers.sh_enabled:
             out["rest"] = p.primitives.read_features_rest(len(rec))
         if bake and p.raster_config.mip_enabled:
-            f = p.buffers.primitive.filter_3d.to_numpy().view(np.float32)[:len(rec)].astype(np.float64)
+            f = self._filter_3d(len(rec)).astype(np.float64)
             s2 = np.exp(2 * rec["log_scale"].astype(np.float64)); s2f = s2 + (f ** 2)[:, None]
             coef = np.sqrt(np.prod(s2, 1) / np.prod(s2f, 1))
             pr = np.clip(out["opacities"] * coef, 1e-6, 1 - 1e-6)
             out["log_scales"] = (0.5 * np.log(s2f)).astype(np.float32); out["scales"] = np.exp(out["log_scales"])
             out["opacities"] = pr.astype(np.float32); out["opacity_logits"] = np.log(pr / (1 - pr)).astype(np.float32)
         return out
+
+    def raw_state(self, bake: bool = True) -> dict:
+        """The splat as stored, for a caller that converts it on its own GPU (no numpy maths here, which would hold the GIL):
+        ``records`` (n, layout dtype), ``rest`` (n, rest_floats) float16 SH bands > 0 or None, ``filter_3d`` (n,) float32 or None
+        (with ``bake``: the Mip-Splatting 3D filter, refreshed; fold it in as ``state(bake=True)`` does)."""
+        self.sync(); p = self.pipeline
+        mip = bake and p.raster_config.mip_enabled and bool(self.cams)
+        if mip:
+            self.update_mip_cameras(); self.sync()
+        rec = p.primitives.read(); n = len(rec); prim = p.primitives
+        rest = None
+        if p.buffers.sh_enabled:
+            if getattr(self, "_download", None) is not None:
+                rest = self._download(prim.sh.features_rest, n * prim.sh.feat_uints * 4).view("<f2").reshape(n, -1)[:, :prim.sh.rest_floats]
+            else:
+                rest = prim.read_features_rest(n)
+        return {"records": rec, "rest": rest, "filter_3d": self._filter_3d(n) if mip else None}
 
     def means(self) -> np.ndarray:
         n = self.count(); p = self.pipeline; dt = p.primitives.dtype
@@ -384,7 +430,7 @@ class LiveTrainer:
         if n > v[0].max_splats:                                              # the splat outgrew this viewer: reallocate (contents are reloaded below)
             v[0].resize(min(self.max_splats, int(n * 1.3)))
         rest = p.primitives.read_features_rest(n) if p.buffers.sh_enabled else None
-        f3d = p.buffers.primitive.filter_3d.to_numpy().view(np.float32)[:n] if p.raster_config.mip_enabled else None
+        f3d = self._filter_3d(n) if p.raster_config.mip_enabled else None
         v[0].load_snapshot(rec["mean"], rec["log_scale"], rec["rot_quat"], np.zeros(n, np.float32), rec["sh0"], features_rest=rest,
                            filter_3d=f3d, mip_kernel_size=p.raster_config.kernel_size,
                            active_sh_degree=min(self.config.appearance.sh_degree, self.step_count // self.sh_band),
