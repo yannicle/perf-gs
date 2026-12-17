@@ -36,3 +36,20 @@ void gatherFloatField(
     uint i = j / width, c = j % width;
     dst[j] = src[i * stride + offset + c];
 }
+
+// dst[offset + y * grid.x + x] = image[start + step * (x, y)].a: the alpha of a render on a pixel grid (step 1: every pixel),
+// packed next to other views' for one readback.
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void copyAlpha(
+    uint3 dtid: SV_DispatchThreadID,
+    RWTexture2D<float4> image,
+    RWStructuredBuffer<float> dst,
+    uniform uint offset,
+    uniform uint2 grid,
+    uniform uint step,
+    uniform uint start)
+{
+    if (dtid.x >= grid.x || dtid.y >= grid.y) return;
+    dst[offset + dtid.y * grid.x + dtid.x] = image[start + step * dtid.xy].w;
+}

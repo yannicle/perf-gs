@@ -79,7 +79,8 @@ class LiveTrainer:
             "clear_adam": ("optimizers/grad_utils.slang", "clearAdamRange"),
             "copy_floats": ("optimizers/grad_utils.slang", "copyFloatRange"),
             "scatter_field": ("live/live_utils.slang", "scatterFloatField"),
-            "gather_field": ("live/live_utils.slang", "gatherFloatField")})
+            "gather_field": ("live/live_utils.slang", "gatherFloatField"),
+            "copy_alpha": ("live/live_utils.slang", "copyAlpha")})
         self.cams: list[Camera] = []
         self.targets: list[spy.Texture] = []
         self.enabled: list[bool] = []
@@ -300,6 +301,39 @@ class LiveTrainer:
         p.render(self.camera(w2c))
         img = p.read_output_image()
         return img[..., :3], (img[..., 3] if img.shape[-1] > 3 else np.ones(img.shape[:2], np.float32))
+
+    def render_alpha(self, w2cs: np.ndarray, step: int = 1, start: int = 0) -> np.ndarray:
+        """Alpha of the current splat from each of ``w2cs`` (n, 4, 4) at the training size, on the pixel grid ``start + step * k``:
+        (n, gh, gw). All views in one command buffer, one small readback (the RGBA texture readback per view costs ~10 ms)."""
+        from trainer.backend.render.rasterizer import COS4_SRGB_EXPONENT
+        p = self.pipeline; ras = p.rasterizer; n = len(w2cs)
+        gw, gh = (self.width - start + step - 1) // step, (self.height - start + step - 1) // step; cnt = gw * gh
+        p.set_active_sh_degree(min(self.config.appearance.sh_degree, self.step_count // self.sh_band))
+        if getattr(self, "_alpha_cap", 0) != n * cnt:              # exact: to_numpy reads the whole buffer (~350 MB/s)
+            self._alpha_buf = self.device.create_buffer(size=n * cnt * 4, usage=spy.BufferUsage.unordered_access | spy.BufferUsage.shader_resource
+                                                        | spy.BufferUsage.copy_source)
+            self._alpha_rb = self.device.create_buffer(size=n * cnt * 4, usage=spy.BufferUsage.copy_destination,
+                                                       memory_type=spy.MemoryType.read_back)       # host-readable, kept: no staging per call
+            self._alpha_cap = n * cnt
+        with p.commands.recording("render_alpha"):
+            enc = p.commands.batch.encoder
+            for i, w2c in enumerate(w2cs):
+                cam = self.camera(w2c)
+                data = np.empty(36, np.float32)                  # as Rasterizer.upload_camera, but inside this command buffer
+                data[0:16] = cam.view_matrix.flatten(); data[16:32] = cam.proj_matrix.flatten()
+                data[32:34] = self.width, self.height; data[34:36] = COS4_SRGB_EXPONENT * ras.natural_vignetting, 0.0
+                enc.upload_buffer_data(ras.camera_buffer, 0, data)
+                ras.upload_camera = lambda camera: None
+                try:
+                    p.rasterize(cam)
+                finally:
+                    del ras.upload_camera
+                p.commands.dispatch(self.kern.copy_alpha, "copy_alpha", thread_count=[gw, gh, 1],
+                                    image=p.buffers.raster.output_image, dst=self._alpha_buf, offset=i * cnt,
+                                    grid=spy.uint2(gw, gh), step=step, start=start)
+            enc.copy_buffer(self._alpha_rb, 0, self._alpha_buf, 0, n * cnt * 4)
+        self.sync()
+        return self._alpha_rb.to_numpy().view(np.float32)[:n * cnt].reshape(n, gh, gw).copy()
 
     def state(self, bake: bool = False) -> dict:
         """Splat arrays. The trainer renders with Mip-Splatting's 3D filter (scale^2 += f^2, opacity *= coef3d); with ``bake`` the
